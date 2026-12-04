@@ -2,7 +2,7 @@
 
 SQL script archive target: one item is one INSERT in a vendor-neutral script
 any database loads. A technology of
-[xmip-core-archive](https://github.com/IlleNilsson/xmip-core-archive).
+[xmip-core-archive](https://github.com/xmip-io/xmip-core-archive).
 
 A script line's literals — a string with its quote doubled, the bytes as
 `X'…'` — are ISO SQL's, written and read by `xmip-core-library-sql`
@@ -15,4 +15,4 @@ server's table are the capability's `archive::sql::SqlArchive`.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

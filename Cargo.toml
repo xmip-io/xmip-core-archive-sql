@@ -3,7 +3,7 @@ name = "xmip-core-archive-sql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-archive-sql"
+repository = "https://github.com/xmip-io/xmip-core-archive-sql"
 description = "SQL script archive target: one item is one INSERT in a vendor-neutral script any database loads. A xmip-core-archive technology."
 publish.workspace = true
 
