@@ -20,8 +20,8 @@
 mod statement;
 
 use std::fmt::Display;
-use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
 use archive::checksum::{self, sha256_hex};
@@ -32,8 +32,12 @@ use crate::statement::Statement;
 
 /// An archive that persists items as `INSERT` statements in scripts rooted at a
 /// directory, one script per data type.
+#[derive(Debug)]
 pub struct SqlScriptArchive {
     root: PathBuf,
+    /// What every receipt of this root shares, `sql:///<root>/`, written
+    /// once here rather than at each receipt written or read.
+    prefix: String,
 }
 
 impl SqlScriptArchive {
@@ -41,20 +45,17 @@ impl SqlScriptArchive {
     /// each script the first time its data type is archived.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    /// What every receipt of this root shares: `sql:///<root>/`.
-    fn prefix(&self) -> String {
-        format!("sql://{}/", net::uri::path_of(&self.root))
+        let root = root.into();
+        let prefix = format!("sql://{}/", net::uri::path_of(&root));
+        Self { root, prefix }
     }
 
     /// The script and identifier a receipt names, refusing a receipt from
     /// under another root. The script name is a sanitized segment, so nothing
     /// outside the root is ever read.
-    fn target_of(&self, location: &str) -> Result<(PathBuf, String), ArchiveError> {
+    fn target_of<'a>(&self, location: &'a str) -> Result<(PathBuf, &'a str), ArchiveError> {
         let rest = location
-            .strip_prefix(&self.prefix())
+            .strip_prefix(self.prefix.as_str())
             .ok_or_else(|| ArchiveError {
                 message: format!(
                     "{location} is not a receipt of the archive at {}",
@@ -71,7 +72,7 @@ impl SqlScriptArchive {
             .ok_or_else(|| ArchiveError {
                 message: format!("{location} does not name a script and an identifier"),
             })?;
-        Ok((self.root.join(script), identifier.to_string()))
+        Ok((self.root.join(script), identifier))
     }
 }
 
@@ -92,23 +93,40 @@ impl ArchiveStore for SqlScriptArchive {
             .append(true)
             .open(&path)
             .map_err(|cause| at(&path, cause))?;
-        writeln!(file, "{}", statement.to_sql()).map_err(|cause| at(&path, cause))?;
+        // The statement and its newline in one write: one call to the file
+        // system, and no other writer's append between the two.
+        let mut line = statement.to_sql();
+        line.push('\n');
+        file.write_all(line.as_bytes())
+            .map_err(|cause| at(&path, cause))?;
         Ok(ArchiveReceipt {
-            location: format!("{}{script}#{}", self.prefix(), statement.identifier),
+            location: format!("{}{script}#{}", self.prefix, statement.identifier),
             checksum: Some(sha256_hex(&statement.bytes)),
         })
     }
 
+    /// The script read a line at a time into one buffer, every statement in
+    /// it read and the last for the identifier kept.
     fn restore(&self, receipt: &ArchiveReceipt) -> Result<ArchiveItem, ArchiveError> {
         let (path, identifier) = self.target_of(&receipt.location)?;
-        let text = std::fs::read_to_string(&path).map_err(|cause| at(&path, cause))?;
+        let file = File::open(&path).map_err(|cause| at(&path, cause))?;
+        let mut script = BufReader::new(file);
+        let mut line = String::new();
         let mut found = None;
-        for (index, line) in text.lines().enumerate() {
+        for number in 1.. {
+            line.clear();
+            if script
+                .read_line(&mut line)
+                .map_err(|cause| at(&path, cause))?
+                == 0
+            {
+                break;
+            }
             if line.trim().is_empty() {
                 continue;
             }
-            let statement = Statement::parse(line).map_err(|reason| ArchiveError {
-                message: format!("{}:{}: {reason}", path.display(), index + 1),
+            let statement = Statement::parse(&line).map_err(|reason| ArchiveError {
+                message: format!("{}:{number}: {reason}", path.display()),
             })?;
             if statement.identifier == identifier {
                 found = Some(statement);
@@ -209,7 +227,7 @@ mod tests {
         let store = SqlScriptArchive::new(&*root);
         store.archive(item("json#1")).expect("archive");
         let receipt = ArchiveReceipt {
-            location: format!("{}json.sql#never", store.prefix()),
+            location: format!("{}json.sql#never", store.prefix),
             checksum: None,
         };
         let refused = store.restore(&receipt).expect_err("no such statement");
@@ -222,7 +240,7 @@ mod tests {
         let root = scratch("missing");
         let store = SqlScriptArchive::new(&*root);
         let receipt = ArchiveReceipt {
-            location: format!("{}csv.sql#x", store.prefix()),
+            location: format!("{}csv.sql#x", store.prefix),
             checksum: None,
         };
         let refused = store.restore(&receipt).expect_err("no script");
@@ -257,6 +275,9 @@ mod tests {
             assert!(line.starts_with("INSERT INTO archive ("), "{line}");
             assert!(line.ends_with(");"), "{line}");
         }
-        assert!(root.join("csv.sql").exists(), "one script per data type");
+        assert!(
+            std::fs::exists(root.join("csv.sql")).expect("the root is readable"),
+            "one script per data type"
+        );
     }
 }

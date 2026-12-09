@@ -5,27 +5,75 @@
 //! loads into any database an operator has. Both literals are ISO SQL's as
 //! `xmip-core-library-sql` writes and reads them (`sql::STANDARD`).
 
+use std::error::Error;
+use std::fmt;
+
 use sql::{Literal, STANDARD};
 
 /// The row one statement carries: the four item columns every archive
 /// technology shares, `metadata` already encoded to one text, and the moment.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Statement {
-    pub data_type: String,
-    pub identifier: String,
-    pub bytes: Vec<u8>,
-    pub metadata: String,
-    pub archived_at: String,
+pub(crate) struct Statement {
+    pub(crate) data_type: String,
+    pub(crate) identifier: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) metadata: String,
+    pub(crate) archived_at: String,
 }
 
 /// Every statement opens the same way; what follows is the five values.
 const HEAD: &str =
     "INSERT INTO archive (data_type, identifier, bytes, metadata, archived_at) VALUES (";
 
+/// Why a line of a script is not a statement, each column counted in
+/// characters from 1.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Unread<'a> {
+    /// The line does not open as [`Statement::to_sql`] writes it.
+    NotAnInsert,
+    /// `token` was due at `column`.
+    Expected { token: &'static str, column: usize },
+    /// A string literal was due at `column`.
+    NoString { column: usize },
+    /// The string literal at `column` never closes.
+    OpenString { column: usize },
+    /// A hex literal was due at `column`.
+    NoHex { column: usize },
+    /// The hex literal at `column` never closes or is not whole bytes.
+    BadHex { column: usize },
+    /// What follows the closing `);`.
+    After(&'a str),
+}
+
+impl fmt::Display for Unread<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAnInsert => f.write_str("not an INSERT INTO archive statement"),
+            Self::Expected { token, column } => {
+                write!(f, "expected {token:?} at column {column}")
+            }
+            Self::NoString { column } => {
+                write!(f, "expected a string literal at column {column}")
+            }
+            Self::OpenString { column } => {
+                write!(f, "the string literal at column {column} is not terminated")
+            }
+            Self::NoHex { column } => write!(f, "expected a hex literal at column {column}"),
+            Self::BadHex { column } => write!(
+                f,
+                "the hex literal at column {column} is not terminated or not whole bytes"
+            ),
+            Self::After(rest) => write!(f, "text after the statement: {rest:?}"),
+        }
+    }
+}
+
+impl Error for Unread<'_> {}
+
 impl Statement {
     /// The statement as one line of SQL, ending in `;`.
     #[must_use]
-    pub fn to_sql(&self) -> String {
+    pub(crate) fn to_sql(&self) -> String {
         format!(
             "{HEAD}{}, {}, {}, {}, {});",
             STANDARD.quote_text(&self.data_type),
@@ -43,11 +91,9 @@ impl Statement {
     /// A line that does not open as [`Statement::to_sql`] writes it, a string
     /// literal left unterminated, a hex literal with an odd digit or an odd
     /// count of them, or anything after the closing `);`.
-    pub fn parse(line: &str) -> Result<Self, String> {
+    pub(crate) fn parse(line: &str) -> Result<Self, Unread<'_>> {
         let line = line.trim();
-        let rest = line
-            .strip_prefix(HEAD)
-            .ok_or_else(|| "not an INSERT INTO archive statement".to_string())?;
+        let rest = line.strip_prefix(HEAD).ok_or(Unread::NotAnInsert)?;
         let (data_type, rest) = string(line, rest)?;
         let rest = expect(line, rest, ", ")?;
         let (identifier, rest) = string(line, rest)?;
@@ -59,7 +105,7 @@ impl Statement {
         let (archived_at, rest) = string(line, rest)?;
         let rest = expect(line, rest, ");")?;
         if !rest.is_empty() {
-            return Err(format!("text after the statement: {rest:?}"));
+            return Err(Unread::After(rest));
         }
         Ok(Self {
             data_type,
@@ -77,48 +123,41 @@ fn column(line: &str, rest: &str) -> usize {
 }
 
 /// `rest` after `token`, or a refusal naming the column.
-fn expect<'a>(line: &str, rest: &'a str, token: &str) -> Result<&'a str, String> {
-    rest.strip_prefix(token)
-        .ok_or_else(|| format!("expected {token:?} at column {}", column(line, rest)))
+fn expect<'a>(line: &str, rest: &'a str, token: &'static str) -> Result<&'a str, Unread<'a>> {
+    rest.strip_prefix(token).ok_or_else(|| Unread::Expected {
+        token,
+        column: column(line, rest),
+    })
 }
 
 /// A string literal: `'...'` with an embedded quote written twice.
-fn string<'a>(line: &str, rest: &'a str) -> Result<(String, &'a str), String> {
+fn string<'a>(line: &str, rest: &'a str) -> Result<(String, &'a str), Unread<'a>> {
+    let at = || column(line, rest);
     if !rest.starts_with('\'') {
-        return Err(format!(
-            "expected a string literal at column {}",
-            column(line, rest)
-        ));
+        return Err(Unread::NoString { column: at() });
     }
     match STANDARD.read_literal(rest) {
         Some((Literal::Text(text), after)) => Ok((text, after)),
-        _ => Err(format!(
-            "the string literal at column {} is not terminated",
-            column(line, rest)
-        )),
+        _ => Err(Unread::OpenString { column: at() }),
     }
 }
 
 /// A hex string literal: `X'6b...'`.
-fn hex_literal<'a>(line: &str, rest: &'a str) -> Result<(Vec<u8>, &'a str), String> {
+fn hex_literal<'a>(line: &str, rest: &'a str) -> Result<(Vec<u8>, &'a str), Unread<'a>> {
+    let at = || column(line, rest);
     if !rest.starts_with("X'") {
-        return Err(format!(
-            "expected a hex literal at column {}",
-            column(line, rest)
-        ));
+        return Err(Unread::NoHex { column: at() });
     }
     match STANDARD.read_literal(rest) {
         Some((Literal::Bytes(bytes), after)) => Ok((bytes, after)),
-        _ => Err(format!(
-            "the hex literal at column {} is not terminated or not whole bytes",
-            column(line, rest)
-        )),
+        _ => Err(Unread::BadHex { column: at() }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn statement() -> Statement {
         Statement {
@@ -163,14 +202,36 @@ mod tests {
     #[test]
     fn a_line_that_is_not_an_insert_is_refused() {
         let refused = Statement::parse("SELECT 1;").expect_err("not an insert");
-        assert!(refused.contains("INSERT"), "{refused}");
+        assert_eq!(refused.to_string(), "not an INSERT INTO archive statement");
     }
 
     #[test]
     fn an_unterminated_string_is_refused() {
         let line = format!("{HEAD}'json', 'open");
         let refused = Statement::parse(&line).expect_err("unterminated");
-        assert!(refused.contains("not terminated"), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            "the string literal at column 91 is not terminated"
+        );
+    }
+
+    #[test]
+    fn each_refusal_names_its_column_and_what_was_due() {
+        let line = format!("{HEAD}'json' 'id'");
+        let refused = Statement::parse(&line).expect_err("no comma");
+        assert_eq!(refused.to_string(), "expected \", \" at column 89");
+        let line = format!("{HEAD}'json', 'id', X'', '', ''); x");
+        let refused = Statement::parse(&line).expect_err("after the end");
+        assert_eq!(refused.to_string(), "text after the statement: \" x\"");
+        let line = format!("{HEAD}json");
+        let refused = Statement::parse(&line).expect_err("no string");
+        assert_eq!(
+            refused.to_string(),
+            "expected a string literal at column 83"
+        );
+        let line = format!("{HEAD}'json', 'id', '', '', '');");
+        let refused = Statement::parse(&line).expect_err("no hex");
+        assert_eq!(refused.to_string(), "expected a hex literal at column 97");
     }
 
     #[test]
@@ -183,18 +244,21 @@ mod tests {
         let sql = wide.to_sql();
         assert_eq!(Statement::parse(&sql).expect("parse"), wide);
         for cut in (0..sql.len()).filter(|&at| sql.is_char_boundary(at)) {
-            assert!(Statement::parse(&sql[..cut]).is_err(), "{cut}");
+            assert_matches!(Statement::parse(&sql[..cut]), Err(_), "{cut}");
         }
         let line = format!("{HEAD}'json',\u{a0}'id', X'', '', '');");
-        assert!(Statement::parse(&line).is_err());
+        assert_matches!(Statement::parse(&line), Err(_));
         let line = format!("{HEAD}'json', 'id', X'é', '', '');");
-        assert!(Statement::parse(&line).is_err());
+        assert_matches!(Statement::parse(&line), Err(_));
     }
 
     #[test]
     fn bad_hex_is_refused() {
         let line = format!("{HEAD}'json', 'id', X'zz', '', '');");
         let refused = Statement::parse(&line).expect_err("bad hex");
-        assert!(refused.contains("hex"), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            "the hex literal at column 97 is not terminated or not whole bytes"
+        );
     }
 }
