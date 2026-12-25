@@ -105,7 +105,7 @@ impl ArchiveStore for SqlScriptArchive {
         })
     }
 
-    /// The script read a line at a time into one buffer, every statement in
+    /// The script read a statement at a time into one buffer, every statement in
     /// it read and the last for the identifier kept.
     fn restore(&self, receipt: &ArchiveReceipt) -> Result<ArchiveItem, ArchiveError> {
         let (path, identifier) = self.target_of(&receipt.location)?;
@@ -113,21 +113,39 @@ impl ArchiveStore for SqlScriptArchive {
         let mut script = BufReader::new(file);
         let mut line = String::new();
         let mut found = None;
+        let mut quoted = false;
         for number in 1.. {
-            line.clear();
+            let start = line.len();
             if script
                 .read_line(&mut line)
                 .map_err(|cause| at(&path, cause))?
                 == 0
             {
+                if quoted {
+                    return Err(ArchiveError {
+                        message: format!("{}:{number}: unfinished SQL string", path.display()),
+                    });
+                }
                 break;
             }
+            // Doubled SQL quotes toggle twice. Newlines within a string
+            // belong to the same statement, including in older scripts.
+            for byte in line[start..].bytes() {
+                if byte == b'\'' {
+                    quoted = !quoted;
+                }
+            }
+            if quoted {
+                continue;
+            }
             if line.trim().is_empty() {
+                line.clear();
                 continue;
             }
             let statement = Statement::parse(&line).map_err(|reason| ArchiveError {
                 message: format!("{}:{number}: {reason}", path.display()),
             })?;
+            line.clear();
             if statement.identifier == identifier {
                 found = Some(statement);
             }
@@ -195,6 +213,17 @@ mod tests {
             store.restore(&second).expect("restore").identifier,
             "json#2"
         );
+    }
+
+    #[test]
+    fn multiline_fields_do_not_hide_later_statements() {
+        let root = scratch("multiline");
+        let store = SqlScriptArchive::new(&*root);
+        let original = item("a'\r\nb\nc");
+        let first = store.archive(original.clone()).expect("first");
+        let next = store.archive(item("later")).expect("next");
+        assert_eq!(store.restore(&first).expect("first"), original);
+        assert_eq!(store.restore(&next).expect("next"), item("later"));
     }
 
     #[test]
