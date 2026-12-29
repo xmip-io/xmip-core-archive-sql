@@ -1,9 +1,12 @@
 //! One archived item as one ISO SQL `INSERT`, on one line, written and read
 //! without a parser crate: the statement has a fixed shape, and reading it back
-//! is a matter of two literal forms — a string with its quotes doubled, and a
-//! hex string `X'...'` for the bytes. Both are ISO/IEC 9075, so the script
-//! loads into any database an operator has. Both literals are ISO SQL's as
-//! `xmip-core-library-sql` writes and reads them (`sql::STANDARD`).
+//! is a matter of three literal forms — a string with its quotes doubled, a
+//! hex string `X'...'` for the bytes, and the Unicode string `U&'...'` for
+//! text that holds a line break, which it names as `\000A` or `\000D`, so no
+//! value ends the line. All are ISO/IEC 9075, so the script
+//! loads into any database an operator has that reads them. The first two are
+//! ISO SQL's as `xmip-core-library-sql` writes and reads them
+//! (`sql::STANDARD`).
 
 use std::error::Error;
 use std::fmt;
@@ -76,11 +79,11 @@ impl Statement {
     pub(crate) fn to_sql(&self) -> String {
         format!(
             "{HEAD}{}, {}, {}, {}, {});",
-            STANDARD.quote_text(&self.data_type),
-            STANDARD.quote_text(&self.identifier),
+            quoted(&self.data_type),
+            quoted(&self.identifier),
             STANDARD.quote_bytes(&self.bytes),
-            STANDARD.quote_text(&self.metadata),
-            STANDARD.quote_text(&self.archived_at)
+            quoted(&self.metadata),
+            quoted(&self.archived_at)
         )
     }
 
@@ -130,16 +133,59 @@ fn expect<'a>(line: &str, rest: &'a str, token: &'static str) -> Result<&'a str,
     })
 }
 
-/// A string literal: `'...'` with an embedded quote written twice.
+/// What a Unicode string literal is written with in place of itself: its
+/// escape first, then what ends a line.
+const ESCAPED: [(&str, &str); 3] = [("\\", "\\\\"), ("\n", "\\000A"), ("\r", "\\000D")];
+
+/// `text` as a string literal that ends no line: plain where it holds no
+/// line break, else `U&'...'`.
+fn quoted(text: &str) -> String {
+    if !text.contains(['\n', '\r']) {
+        return STANDARD.quote_text(text);
+    }
+    let escaped = ESCAPED
+        .iter()
+        .fold(text.to_string(), |text, (held, written)| {
+            text.replace(held, written)
+        });
+    format!("U&{}", STANDARD.quote_text(&escaped))
+}
+
+/// The text a Unicode string literal's escapes name, or `None` where one is
+/// not of [`ESCAPED`].
+fn unescaped(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        let (before, escape) = rest.split_at(at);
+        out.push_str(before);
+        let (held, after) = ESCAPED
+            .iter()
+            .find_map(|(held, written)| Some((held, escape.strip_prefix(written)?)))?;
+        out.push_str(held);
+        rest = after;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// A string literal: `'...'` with an embedded quote written twice, or that
+/// after `U&`, its escapes undone.
 fn string<'a>(line: &str, rest: &'a str) -> Result<(String, &'a str), Unread<'a>> {
     let at = || column(line, rest);
-    if !rest.starts_with('\'') {
+    let unicode = rest.strip_prefix("U&");
+    let literal = unicode.unwrap_or(rest);
+    if !literal.starts_with('\'') {
         return Err(Unread::NoString { column: at() });
     }
-    match STANDARD.read_literal(rest) {
-        Some((Literal::Text(text), after)) => Ok((text, after)),
-        _ => Err(Unread::OpenString { column: at() }),
-    }
+    let read = match STANDARD.read_literal(literal) {
+        Some((Literal::Text(text), after)) if unicode.is_some() => {
+            unescaped(&text).map(|text| (text, after))
+        }
+        Some((Literal::Text(text), after)) => Some((text, after)),
+        _ => None,
+    };
+    read.ok_or_else(|| Unread::OpenString { column: at() })
 }
 
 /// A hex string literal: `X'6b...'`.
@@ -260,5 +306,22 @@ mod tests {
             refused.to_string(),
             "the hex literal at column 97 is not terminated or not whole bytes"
         );
+    }
+
+    #[test]
+    fn a_line_break_in_a_value_ends_no_line_and_a_broken_escape_is_refused() {
+        let broken = Statement {
+            identifier: "a'\r\nb\\000A\\".to_string(),
+            metadata: "k\u{1f}one\ntwo\\".to_string(),
+            ..statement()
+        };
+        let sql = broken.to_sql();
+        assert!(!sql.contains(['\n', '\r']), "{sql}");
+        assert!(sql.contains(r"U&'a''\000D\000Ab\\000A\\'"), "{sql}");
+        assert_eq!(Statement::parse(&sql).expect("parse"), broken);
+        for escape in ["\\", "\\000a", "\\+00000A"] {
+            let line = format!("{HEAD}U&'{escape}', 'id', X'', '', '');");
+            assert_matches!(Statement::parse(&line), Err(_), "{escape}");
+        }
     }
 }

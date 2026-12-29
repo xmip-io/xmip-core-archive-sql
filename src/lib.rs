@@ -7,27 +7,37 @@
 //! A xmip-core-archive **technology** (repository-model.md): it depends on the
 //! archive capability for the [`ArchiveStore`] trait and its item, receipt and
 //! error types, never the reverse. One script per data type at
-//! `<root>/<data_type>.sql`; one item is one line of vendor-neutral ISO SQL
+//! `<root>/<data_type>.sql`, what a file name may not hold of the data type
+//! percent-encoded, so no two share one; one item is one line of
+//! vendor-neutral ISO SQL
 //! with the four columns every archive technology shares — `data_type`,
 //! `identifier`, `bytes`, `metadata` — and `archived_at`, so an operator loads
 //! the script into whatever database is to hand, and this crate reads it
 //! without one. The receipt carries the SHA-256 of the bytes, and `restore`
-//! checks it. The metadata text, the moment, the safe script name, the
-//! checksum and its check come from the capability — `archive::metadata`,
-//! `archive::timestamp`, `archive::layout` and `archive::checksum` (ADR-0044;
+//! checks it. The metadata text, the moment, the claim an item is judged by,
+//! the checksum and its check come from the capability — `archive::metadata`,
+//! `archive::timestamp`, `archive::named` and `archive::checksum` (ADR-0044;
 //! the check since 2026-11-20); the statement itself is this technology's own.
+//!
+//! The receipt is given once the statement is on disk (`script`). An item is
+//! kept once: archived again with the same bytes it answers the same receipt,
+//! and with other bytes it is refused (ADR-0040, amendment 2026-11-19).
 
+mod script;
 mod statement;
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use archive::checksum::{self, sha256_hex};
-use archive::layout::sanitize;
+use archive::named::Claim;
 use archive::{ArchiveError, ArchiveItem, ArchiveReceipt, ArchiveStore, metadata, timestamp};
+use codec::percent;
+use xcore::lock::Locked;
 
+use crate::script::Script;
 use crate::statement::Statement;
 
 /// An archive that persists items as `INSERT` statements in scripts rooted at a
@@ -38,6 +48,8 @@ pub struct SqlScriptArchive {
     /// What every receipt of this root shares, `sql:///<root>/`, written
     /// once here rather than at each receipt written or read.
     prefix: String,
+    /// Each data type's script this archive has been asked of.
+    scripts: Mutex<BTreeMap<String, Arc<Mutex<Script>>>>,
 }
 
 impl SqlScriptArchive {
@@ -47,13 +59,29 @@ impl SqlScriptArchive {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let prefix = format!("sql://{}/", net::uri::path_of(&root));
-        Self { root, prefix }
+        Self {
+            root,
+            prefix,
+            scripts: Mutex::default(),
+        }
     }
 
-    /// The script and identifier a receipt names, refusing a receipt from
-    /// under another root. The script name is a sanitized segment, so nothing
-    /// outside the root is ever read.
-    fn target_of<'a>(&self, location: &'a str) -> Result<(PathBuf, &'a str), ArchiveError> {
+    /// The script that keeps the items of `data_type`.
+    fn script(&self, data_type: &str) -> Arc<Mutex<Script>> {
+        let mut scripts = self.scripts.locked();
+        if let Some(script) = scripts.get(data_type) {
+            return Arc::clone(script);
+        }
+        let path = self.root.join(name_of(data_type));
+        let script = Arc::new(Mutex::new(Script::new(path, data_type.to_string())));
+        scripts.insert(data_type.to_string(), Arc::clone(&script));
+        script
+    }
+
+    /// The data type and identifier a receipt names, refusing a receipt from
+    /// under another root. The script's name is the one its data type is
+    /// given, so nothing outside the root is ever read.
+    fn target_of<'a>(&self, location: &'a str) -> Result<(String, &'a str), ArchiveError> {
         let rest = location
             .strip_prefix(self.prefix.as_str())
             .ok_or_else(|| ArchiveError {
@@ -62,96 +90,70 @@ impl SqlScriptArchive {
                     self.root.display()
                 ),
             })?;
-        let (script, identifier) = rest
-            .split_once('#')
-            .filter(|(script, _)| {
-                script
-                    .strip_suffix(".sql")
-                    .is_some_and(|stem| !stem.is_empty() && sanitize(stem) == stem)
+        rest.split_once('#')
+            .and_then(|(script, identifier)| {
+                let data_type = percent::decode(script.strip_suffix(".sql")?);
+                (name_of(&data_type) == script).then_some((data_type, identifier))
             })
             .ok_or_else(|| ArchiveError {
                 message: format!("{location} does not name a script and an identifier"),
-            })?;
-        Ok((self.root.join(script), identifier))
+            })
     }
+}
+
+/// The script of `data_type`, by name: a name of its own for each.
+fn name_of(data_type: &str) -> String {
+    format!("{}.sql", percent::encode(data_type, false))
 }
 
 impl ArchiveStore for SqlScriptArchive {
     fn archive(&self, item: ArchiveItem) -> Result<ArchiveReceipt, ArchiveError> {
-        let script = format!("{}.sql", sanitize(&item.data_type));
-        let path = self.root.join(&script);
-        std::fs::create_dir_all(&self.root).map_err(ArchiveError::caused_by)?;
+        let location = format!(
+            "{}{}#{}",
+            self.prefix,
+            name_of(&item.data_type),
+            item.identifier
+        );
         let statement = Statement {
+            metadata: metadata::encode(&item.metadata),
             data_type: item.data_type,
             identifier: item.identifier,
             bytes: item.bytes,
-            metadata: metadata::encode(&item.metadata),
             archived_at: timestamp::now(),
         };
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|cause| at(&path, cause))?;
-        // The statement and its newline in one write: one call to the file
-        // system, and no other writer's append between the two.
-        let mut line = statement.to_sql();
-        line.push('\n');
-        file.write_all(line.as_bytes())
-            .map_err(|cause| at(&path, cause))?;
+        let script = self.script(&statement.data_type);
+        let mut script = script.locked();
+        let there = script
+            .add(&statement)
+            .map_err(|cause| at(script.path(), cause))?;
+        drop(script);
+        let checksum = sha256_hex(&statement.bytes);
+        if let Some(there) = there {
+            let kept = sha256_hex(&there.bytes);
+            claim(&statement, &checksum).against(&claim(&there, &kept), &location)?;
+        }
         Ok(ArchiveReceipt {
-            location: format!("{}{script}#{}", self.prefix, statement.identifier),
-            checksum: Some(sha256_hex(&statement.bytes)),
+            location,
+            checksum: Some(checksum),
         })
     }
 
-    /// The script read a statement at a time into one buffer, every statement in
-    /// it read and the last for the identifier kept.
     fn restore(&self, receipt: &ArchiveReceipt) -> Result<ArchiveItem, ArchiveError> {
-        let (path, identifier) = self.target_of(&receipt.location)?;
-        let file = File::open(&path).map_err(|cause| at(&path, cause))?;
-        let mut script = BufReader::new(file);
-        let mut line = String::new();
-        let mut found = None;
-        let mut quoted = false;
-        for number in 1.. {
-            let start = line.len();
-            if script
-                .read_line(&mut line)
-                .map_err(|cause| at(&path, cause))?
-                == 0
-            {
-                if quoted {
-                    return Err(ArchiveError {
-                        message: format!("{}:{number}: unfinished SQL string", path.display()),
-                    });
-                }
-                break;
-            }
-            // Doubled SQL quotes toggle twice. Newlines within a string
-            // belong to the same statement, including in older scripts.
-            for byte in line[start..].bytes() {
-                if byte == b'\'' {
-                    quoted = !quoted;
-                }
-            }
-            if quoted {
-                continue;
-            }
-            if line.trim().is_empty() {
-                line.clear();
-                continue;
-            }
-            let statement = Statement::parse(&line).map_err(|reason| ArchiveError {
-                message: format!("{}:{number}: {reason}", path.display()),
-            })?;
-            line.clear();
-            if statement.identifier == identifier {
-                found = Some(statement);
-            }
-        }
+        let (data_type, identifier) = self.target_of(&receipt.location)?;
+        let script = self.script(&data_type);
+        let mut script = script.locked();
+        let found = script
+            .get(identifier)
+            .map_err(|cause| at(script.path(), cause))?;
+        let unread = script.unread().map_or_else(String::new, |(line, reason)| {
+            format!("; line {line} of it is no statement: {reason}")
+        });
+        drop(script);
         let statement = found.ok_or_else(|| ArchiveError {
-            message: format!("no statement for {identifier} in {}", receipt.location),
+            message: format!(
+                "no statement for {identifier} in {}{unread}",
+                receipt.location
+            ),
         })?;
         checksum::verify(receipt, None, &statement.bytes)?;
         Ok(ArchiveItem {
@@ -160,6 +162,15 @@ impl ArchiveStore for SqlScriptArchive {
             bytes: statement.bytes,
             metadata: metadata::decode(&statement.metadata),
         })
+    }
+}
+
+/// What `statement`, whose bytes' SHA-256 is `checksum`, claims.
+fn claim<'a>(statement: &'a Statement, checksum: &'a str) -> Claim<'a> {
+    Claim {
+        data_type: &statement.data_type,
+        identifier: &statement.identifier,
+        checksum,
     }
 }
 
@@ -238,16 +249,94 @@ mod tests {
     }
 
     #[test]
-    fn the_last_statement_for_an_identifier_wins() {
-        let root = scratch("last");
+    fn an_archived_item_is_never_written_over_and_again_is_the_same_receipt() {
+        let root = scratch("again");
         let store = SqlScriptArchive::new(&*root);
-        store.archive(item("json#1")).expect("first");
+        let first = store.archive(item("json#1")).expect("first");
+        // Another store on the same script, as another process has.
+        let other = SqlScriptArchive::new(&*root);
+        assert_eq!(other.archive(item("json#1")).expect("again"), first);
         let later = ArchiveItem {
             bytes: b"{\"kept\":\"again\"}".to_vec(),
             ..item("json#1")
         };
-        let receipt = store.archive(later.clone()).expect("second");
-        assert_eq!(store.restore(&receipt).expect("restore"), later);
+        let refused = store.archive(later).expect_err("other bytes");
+        assert!(refused.message.contains("never written over"), "{refused}");
+        assert_eq!(store.restore(&first).expect("restore"), item("json#1"));
+        let script = std::fs::read_to_string(root.join("json.sql")).expect("the script");
+        assert_eq!(script.lines().count(), 1, "{script}");
+    }
+
+    #[test]
+    fn two_stores_adding_to_one_script_each_find_what_both_kept() {
+        let root = scratch("both");
+        let stores = [(); 2].map(|()| SqlScriptArchive::new(&*root));
+        let receipts: Vec<ArchiveReceipt> = std::thread::scope(|scope| {
+            let adding = [0, 1].map(|which| {
+                let store = &stores[which];
+                scope.spawn(move || {
+                    let one = |at| store.archive(item(&format!("{which}-{at}")));
+                    (0..10).map(|at| one(at).expect("archived")).collect()
+                })
+            });
+            let joined = adding.map(|one| one.join().expect("no panic"));
+            joined.into_iter().flat_map(|one: Vec<_>| one).collect()
+        });
+        for receipt in &receipts {
+            for store in &stores {
+                store.restore(receipt).expect("restored");
+            }
+        }
+        assert_eq!(receipts.len(), 20);
+    }
+
+    #[test]
+    fn data_types_are_kept_apart_and_each_receipt_restores_its_own() {
+        let root = scratch("apart");
+        let store = SqlScriptArchive::new(&*root);
+        let kept = [
+            "text/plain",
+            "text_plain",
+            "JSON",
+            "json",
+            "",
+            "../x",
+            "a%2Fb",
+        ]
+        .map(|name| {
+            let mut one = item("same");
+            one.data_type = name.to_string();
+            one.bytes = name.as_bytes().to_vec();
+            (store.archive(one.clone()).expect(name), one)
+        });
+        for (receipt, one) in &kept {
+            assert_eq!(&store.restore(receipt).expect("restore"), one);
+        }
+        assert!(root.join("text%2Fplain.sql").exists());
+    }
+
+    #[test]
+    fn a_line_cut_short_or_foreign_hides_no_other_and_the_next_stands_apart() {
+        let root = scratch("cut");
+        let path = root.join("json.sql");
+        let store = SqlScriptArchive::new(&*root);
+        let before = store.archive(item("before")).expect("before");
+        let mut script = std::fs::read(&path).expect("the script");
+        let half = script[..script.len() / 2].to_vec();
+        script.extend(b"\xff not text\n");
+        script.extend(half);
+        std::fs::write(&path, script).expect("cut");
+        let after = store.archive(item("after")).expect("after");
+        for store in [store, SqlScriptArchive::new(&*root)] {
+            assert_eq!(store.restore(&before).expect("before"), item("before"));
+            assert_eq!(store.restore(&after).expect("after"), item("after"));
+            let gone = ArchiveReceipt {
+                location: format!("{}json.sql#gone", store.prefix),
+                checksum: None,
+            };
+            let refused = store.restore(&gone).expect_err("never kept");
+            assert!(refused.message.contains("line 2 of it"), "{refused}");
+        }
     }
 
     #[test]

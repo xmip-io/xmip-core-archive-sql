@@ -14,10 +14,16 @@ path = "src/lib.rs"
 # A Technology depends on its parent Capability, never the reverse
 # (repository-model.md). The ArchiveStore trait and its types live there.
 archive = { workspace = true }
+# A data type as the name of its script.
+codec = { workspace = true }
+# A directory synced, so a new script is there after a stop.
+file = { workspace = true }
 # A filesystem path as the path of a URI, written once for the estate.
 net = { workspace = true }
 # SQL: ISO SQL's string and hex literals, written and read back.
 sql = { workspace = true }
+# The disk's time told apart from Xmip's, and the one way to a lock.
+xcore = { workspace = true }
 
 [dev-dependencies]
 # The tests archive the capability's fixture item (ADR-0044); the feature
