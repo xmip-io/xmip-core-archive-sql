@@ -295,7 +295,7 @@ mod tests {
         let root = scratch("apart");
         let store = SqlScriptArchive::new(&*root);
         let kept = [
-            "text/plain",
+            codec::mime::PLAIN_TEXT,
             "text_plain",
             "JSON",
             "json",
