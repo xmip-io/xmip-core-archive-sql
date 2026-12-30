@@ -27,8 +27,7 @@ mod script;
 mod statement;
 
 use std::collections::BTreeMap;
-use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use archive::checksum::{self, sha256_hex};
@@ -125,7 +124,7 @@ impl ArchiveStore for SqlScriptArchive {
         let mut script = script.locked();
         let there = script
             .add(&statement)
-            .map_err(|cause| at(script.path(), cause))?;
+            .map_err(|cause| ArchiveError::at(script.path(), cause))?;
         drop(script);
         let checksum = sha256_hex(&statement.bytes);
         if let Some(there) = there {
@@ -144,7 +143,7 @@ impl ArchiveStore for SqlScriptArchive {
         let mut script = script.locked();
         let found = script
             .get(identifier)
-            .map_err(|cause| at(script.path(), cause))?;
+            .map_err(|cause| ArchiveError::at(script.path(), cause))?;
         let unread = script.unread().map_or_else(String::new, |(line, reason)| {
             format!("; line {line} of it is no statement: {reason}")
         });
@@ -171,12 +170,6 @@ fn claim<'a>(statement: &'a Statement, checksum: &'a str) -> Claim<'a> {
         data_type: &statement.data_type,
         identifier: &statement.identifier,
         checksum,
-    }
-}
-
-fn at(path: &Path, cause: impl Display) -> ArchiveError {
-    ArchiveError {
-        message: format!("{}: {cause}", path.display()),
     }
 }
 
